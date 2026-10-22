@@ -18,8 +18,6 @@ class ApplicationMonitor {
     private let systemClient: ApplicationMonitorSystemClient
 
     private var debounceTimer: Timer?
-    private var pendingBundleId: String?
-    private var pendingDisplayName: String?
     private var lastReportedBundleId: String?
 
     init(systemClient: ApplicationMonitorSystemClient = NativeWorkspaceClient()) {
@@ -28,7 +26,14 @@ class ApplicationMonitor {
 
     func start() {
         systemClient.subscribeToAppChanges(observer: self, selector: #selector(handleWorkspaceNotification(_:)))
+        refreshCurrentApplication()
+    }
 
+    /// Report a fresh foreground snapshot after wake or a display change, and
+    /// keep debounce bookkeeping aligned with the app reported to the manager.
+    func refreshCurrentApplication() {
+        debounceTimer?.invalidate()
+        debounceTimer = nil
         if let (bundleId, name) = getCurrentApplication() {
             lastReportedBundleId = bundleId
             delegate?.applicationDidChange(bundleIdentifier: bundleId, displayName: name)
@@ -38,6 +43,7 @@ class ApplicationMonitor {
     func stop() {
         debounceTimer?.invalidate()
         debounceTimer = nil
+        lastReportedBundleId = nil
         systemClient.unsubscribeFromAppChanges(observer: self)
     }
 
@@ -56,6 +62,11 @@ class ApplicationMonitor {
     }
 
     @objc private func handleWorkspaceNotification(_ notification: Notification) {
+        // Every activation supersedes the pending one, even a return to the
+        // last reported app or an app we cannot identify.
+        debounceTimer?.invalidate()
+        debounceTimer = nil
+
         guard let appInfo = systemClient.extractAppInfo(from: notification) else {
             delegate?.applicationMonitoringFailed(error: .workspaceUnavailable)
             return
@@ -66,26 +77,25 @@ class ApplicationMonitor {
             return
         }
 
-        let displayName = appInfo.displayName ?? bundleId
-
         guard bundleId != lastReportedBundleId else {
             return
         }
 
-        debounceTimer?.invalidate()
-
-        pendingBundleId = bundleId
-        pendingDisplayName = displayName
-
         debounceTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: false) { [weak self] _ in
-            guard let self = self,
-                  let bundleId = self.pendingBundleId,
-                  let displayName = self.pendingDisplayName else {
+            guard let self else { return }
+            self.debounceTimer = nil
+
+            // The notification may already be stale by the time the timer fires.
+            guard let current = self.getCurrentApplication(),
+                  current.bundleIdentifier != self.lastReportedBundleId else {
                 return
             }
 
-            self.lastReportedBundleId = bundleId
-            self.delegate?.applicationDidChange(bundleIdentifier: bundleId, displayName: displayName)
+            self.lastReportedBundleId = current.bundleIdentifier
+            self.delegate?.applicationDidChange(
+                bundleIdentifier: current.bundleIdentifier,
+                displayName: current.displayName
+            )
         }
     }
 }

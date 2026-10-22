@@ -92,6 +92,7 @@ class MenuBarInterface: NSObject, NSMenuDelegate {
     @objc private func handleStatusBarButtonClick() {
         guard let button = statusItem.button else { return }
 
+        manager.refreshTrueToneState()
         updateMenu()
 
         button.isHighlighted = true
@@ -302,30 +303,21 @@ class MenuBarInterface: NSObject, NSMenuDelegate {
         UpdaterManager.shared.checkForUpdates()
     }
 
-    private func performAction(_ action: @escaping () throws -> Void) {
+    private func performAction(_ action: () throws -> Void) {
         guard !isPerformingAction else { return }
         isPerformingAction = true
         updateMenu()
 
-        DispatchQueue.global().async { [weak self] in
-            defer {
-                DispatchQueue.main.async {
-                    self?.isPerformingAction = false
-                    self?.updateMenu()
-                }
-            }
+        // Serialize rule edits with workspace events and retry callbacks.
+        defer {
+            isPerformingAction = false
+            updateMenu()
+        }
 
-            do {
-                try action()
-            } catch {
-                DispatchQueue.main.async {
-                    self?.showNotification(
-                        title: "Error",
-                        message: error.localizedDescription,
-                        type: .error
-                    )
-                }
-            }
+        do {
+            try action()
+        } catch {
+            showNotification(title: "Error", message: error.localizedDescription, type: .error)
         }
     }
 

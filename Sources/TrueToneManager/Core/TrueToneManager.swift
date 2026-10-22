@@ -8,6 +8,8 @@ class TrueToneManager {
     private var trueToneController: TrueToneController?
     var preferenceStore: PreferenceStore
     private let log = OSLog(subsystem: "com.truetonemanager", category: "TrueToneManager")
+    private var pendingRetry: DispatchWorkItem?
+    private var retryGeneration: UInt64 = 0
 
     private static let defaultStateKey = "DefaultTrueToneState"
 
@@ -107,12 +109,10 @@ class TrueToneManager {
     /// plugged/unplugged). Refreshes the known state and re-applies the current
     /// app's rule now that availability may have changed.
     func handleDisplayConfigurationChange() {
-        if let controller = trueToneController, controller.isAvailable(),
-           let state = try? controller.getCurrentState() {
-            currentTrueToneState = state
-            if let current = currentApplication {
-                handleApplicationChange(bundleIdentifier: current.bundleIdentifier)
-            }
+        cancelPendingRetry()
+        refreshTrueToneState()
+        if isTrueToneAvailable {
+            applicationMonitor.refreshCurrentApplication()
         }
         DispatchQueue.main.async { [weak self] in
             self?.onStateChanged?()
@@ -146,6 +146,7 @@ class TrueToneManager {
     }
 
     func stop() {
+        cancelPendingRetry()
         applicationMonitor.stop()
 
         do {
@@ -156,6 +157,7 @@ class TrueToneManager {
     }
 
     func handleApplicationChange(bundleIdentifier: String) {
+        cancelPendingRetry()
         os_log(.info, log: log, "Application changed: %{public}@", bundleIdentifier)
 
         let targetState: Bool
@@ -167,17 +169,12 @@ class TrueToneManager {
             return
         }
 
-        if targetState == currentTrueToneState {
-            os_log(.debug, log: log, "State already matches, no change needed")
-            return
-        }
-
-        os_log(.info, log: log, "Switching TrueTone to %{public}@ for %{public}@",
+        os_log(.info, log: log, "Applying TrueTone %{public}@ for %{public}@",
                targetState ? "On" : "Off",
                bundleIdentifier)
 
         do {
-            try applyTrueToneState(targetState, for: bundleIdentifier)
+            try applyTrueToneState(targetState)
             os_log(.info, log: log, "Successfully applied TrueTone %{public}@ for %{public}@",
                    targetState ? "On" : "Off",
                    bundleIdentifier)
@@ -185,43 +182,69 @@ class TrueToneManager {
             os_log(.error, log: log, "Failed to apply TrueTone state: %{public}@, retrying...",
                    error.localizedDescription)
 
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                do {
-                    try self?.applyTrueToneState(targetState, for: bundleIdentifier)
-                    os_log(.info, log: self?.log ?? .default,
-                           "Retry succeeded for %{public}@", bundleIdentifier)
-                } catch {
-                    os_log(.error, log: self?.log ?? .default,
-                           "Retry failed for %{public}@: %{public}@",
-                           bundleIdentifier,
-                           error.localizedDescription)
-                }
-            }
+            scheduleRetry(for: bundleIdentifier)
         }
     }
 
-    private func applyTrueToneState(_ enabled: Bool, for bundleIdentifier: String) throws {
+    private func cancelPendingRetry() {
+        pendingRetry?.cancel()
+        pendingRetry = nil
+        retryGeneration &+= 1
+    }
+
+    private func scheduleRetry(for bundleIdentifier: String) {
+        let generation = retryGeneration
+        let retry = DispatchWorkItem { [weak self] in
+            guard let self, generation == self.retryGeneration else { return }
+            self.pendingRetry = nil
+
+            // Check the live foreground app too: its activation may still be
+            // waiting for the monitor's debounce timer.
+            guard self.currentApplication?.bundleIdentifier == bundleIdentifier,
+                  self.applicationMonitor.getCurrentApplication()?.bundleIdentifier == bundleIdentifier,
+                  self.isTrueToneAvailable else {
+                return
+            }
+
+            let targetState = self.preferenceStore.getPreference(for: bundleIdentifier)?.trueToneEnabled
+                ?? self.defaultTrueToneState
+            do {
+                try self.applyTrueToneState(targetState)
+                os_log(.info, log: self.log, "Retry succeeded for %{public}@", bundleIdentifier)
+            } catch {
+                os_log(.error, log: self.log, "Retry failed for %{public}@: %{public}@",
+                       bundleIdentifier, error.localizedDescription)
+            }
+        }
+        pendingRetry = retry
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: retry)
+    }
+
+    /// Refresh status without applying a rule, e.g. when opening the menu after
+    /// the user changed True Tone in System Settings.
+    func refreshTrueToneState() {
+        guard let controller = trueToneController, controller.isAvailable(),
+              let state = try? controller.getCurrentState() else { return }
+        if currentTrueToneState != state {
+            currentTrueToneState = state
+        }
+    }
+
+    private func applyTrueToneState(_ enabled: Bool) throws {
         guard let controller = trueToneController else {
             throw TrueToneControllerError.unsupportedHardware
         }
 
-        try controller.setTrueTone(enabled: enabled)
-        currentTrueToneState = enabled
-    }
-
-    /// Apply the state if TrueTone is controllable right now; otherwise leave it
-    /// for the next display-configuration change. The preference is already
-    /// persisted, so the intent isn't lost.
-    private func applyIfAvailable(_ enabled: Bool, for bundleIdentifier: String) {
-        guard isTrueToneAvailable else {
-            os_log(.info, log: log, "TrueTone unavailable, preference saved but not applied for %{public}@", bundleIdentifier)
-            return
-        }
+        // The controller reads the actual system state and skips redundant
+        // writes. The manager's cached state must never bypass that check.
         do {
-            try applyTrueToneState(enabled, for: bundleIdentifier)
+            try controller.setTrueTone(enabled: enabled)
         } catch {
-            os_log(.error, log: log, "Failed to apply TrueTone state for %{public}@: %{public}@",
-                   bundleIdentifier, error.localizedDescription)
+            refreshTrueToneState()
+            throw error
+        }
+        if currentTrueToneState != enabled {
+            currentTrueToneState = enabled
         }
     }
 
@@ -257,7 +280,7 @@ class TrueToneManager {
         try preferenceStore.setPreference(preference)
 
         if bundleIdentifier == currentApplication?.bundleIdentifier {
-            applyIfAvailable(enabled ?? defaultTrueToneState, for: bundleIdentifier)
+            handleApplicationChange(bundleIdentifier: bundleIdentifier)
         }
 
         let ruleDescription = enabled.map { $0 ? "On" : "Off" } ?? "Use Default"
@@ -272,7 +295,7 @@ class TrueToneManager {
         try preferenceStore.removePreference(for: bundleIdentifier)
 
         if bundleIdentifier == currentApplication?.bundleIdentifier {
-            applyIfAvailable(defaultTrueToneState, for: bundleIdentifier)
+            handleApplicationChange(bundleIdentifier: bundleIdentifier)
         }
 
         os_log(.info, log: log, "Removed preference for %{public}@, restored default TrueTone %{public}@",

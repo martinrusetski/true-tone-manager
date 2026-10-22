@@ -33,6 +33,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             name: NSApplication.didChangeScreenParametersNotification,
             object: nil
         )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(handleScreenParametersChanged),
+            name: NSWorkspace.didWakeNotification,
+            object: nil
+        )
 
         manager.startAsync { [weak self] error in
             guard let self else { return }

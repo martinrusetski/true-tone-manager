@@ -127,4 +127,39 @@ final class PreferenceStoreTests: XCTestCase {
         XCTAssertEqual(result?.trueToneEnabled, true)
         XCTAssertEqual(result?.displayName, "Replacement")
     }
+
+    func testFailedReplacementRestoresPreviousRuleInMemoryAndOnDisk() throws {
+        let original = AppPreference(bundleIdentifier: "com.test.app", trueToneEnabled: false, displayName: "Original")
+        try store.setPreference(original)
+        let blockedURL = try blockTemporarySaveFile()
+
+        XCTAssertThrowsError(try store.setPreference(
+            AppPreference(bundleIdentifier: "com.test.app", trueToneEnabled: true, displayName: "Changed")
+        ))
+        XCTAssertEqual(store.getPreference(for: original.bundleIdentifier), original)
+
+        try FileManager.default.removeItem(at: blockedURL)
+        try store.savePreferences()
+        let reloadedStore = PreferenceStore(preferencesURL: temporaryDirectory.appendingPathComponent("preferences.json"))
+        try reloadedStore.loadPreferences()
+        XCTAssertEqual(reloadedStore.getPreference(for: original.bundleIdentifier), original)
+    }
+
+    func testFailedNewRuleDoesNotRemainInMemory() throws {
+        _ = try blockTemporarySaveFile()
+
+        XCTAssertThrowsError(try store.setPreference(
+            AppPreference(bundleIdentifier: "com.test.new", trueToneEnabled: true, displayName: "New")
+        ))
+
+        XCTAssertNil(store.getPreference(for: "com.test.new"))
+    }
+
+    private func blockTemporarySaveFile() throws -> URL {
+        let blockedURL = temporaryDirectory.appendingPathComponent("preferences.json.tmp")
+        try FileManager.default.createDirectory(at: blockedURL, withIntermediateDirectories: true)
+        try Data("Block replacement with a nonempty directory".utf8)
+            .write(to: blockedURL.appendingPathComponent("blocker"))
+        return blockedURL
+    }
 }

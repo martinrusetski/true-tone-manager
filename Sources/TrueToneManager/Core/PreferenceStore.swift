@@ -149,15 +149,15 @@ class PreferenceStore {
             throw PreferenceStoreError.invalidBundleIdentifier
         }
 
-        queue.sync(flags: .barrier) {
-            preferences[preference.bundleIdentifier] = preference
+        let previous = queue.sync(flags: .barrier) {
+            preferences.updateValue(preference, forKey: preference.bundleIdentifier)
         }
 
         do {
             try savePreferences()
         } catch {
-            _ = queue.sync(flags: .barrier) {
-                preferences.removeValue(forKey: preference.bundleIdentifier)
+            queue.sync(flags: .barrier) {
+                preferences[preference.bundleIdentifier] = previous
             }
             throw error
         }
