@@ -6,6 +6,8 @@
 #   1. $SPARKLE_PRIVATE_KEY  (base64 string; used in CI via a GitHub secret)
 #   2. the login Keychain    (local machine, where generate_keys stored it)
 #
+# Set RELEASE_NOTES_FILE to add release notes to the entry.
+#
 # Usage:
 #   ./update-appcast.sh <short-version> <build-version> <dmg-path> <download-url>
 # Example:
@@ -43,11 +45,20 @@ else
     SIG_ATTRS="$("$SIGN_UPDATE" "$DMG_PATH")"
 fi
 
+# Release notes, if RELEASE_NOTES_FILE names a non-empty file, show in Sparkle's
+# update window. They're Markdown, which reads fine as plain text.
+DESCRIPTION=""
+if [ -n "$RELEASE_NOTES_FILE" ] && [ -s "$RELEASE_NOTES_FILE" ]; then
+    NOTES="$(sed 's/]]>/]]\&gt;/g' "$RELEASE_NOTES_FILE")"
+    DESCRIPTION="
+      <description sparkle:format=\"plain-text\"><![CDATA[${NOTES}]]></description>"
+fi
+
 PUB_DATE="$(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S +0000')"
 
 ITEM="    <item>
       <title>${SHORT_VERSION}</title>
-      <pubDate>${PUB_DATE}</pubDate>
+      <pubDate>${PUB_DATE}</pubDate>${DESCRIPTION}
       <sparkle:version>${BUILD_VERSION}</sparkle:version>
       <sparkle:shortVersionString>${SHORT_VERSION}</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>${MIN_SYSTEM_VERSION}</sparkle:minimumSystemVersion>
